@@ -61,6 +61,9 @@ interface ColonyContextValue {
   deleteColony: (colonyId: string) => Promise<void>;
   /** Refresh colony data from the server */
   refresh: () => void;
+  /** Cache-busting version for user avatar — bump after upload */
+  userAvatarVersion: number;
+  bumpUserAvatar: () => void;
 }
 
 const ColonyContext = createContext<ColonyContextValue | null>(null);
@@ -87,6 +90,9 @@ export function ColonyProvider({ children }: { children: ReactNode }) {
   const [, setLastVisit] = useState<Record<string, number>>(() =>
     loadJson(LAST_VISIT_KEY, {}),
   );
+
+  const [userAvatarVersion, setUserAvatarVersion] = useState(0);
+  const bumpUserAvatar = useCallback(() => setUserAvatarVersion((v) => v + 1), []);
 
   const coloniesRef = useRef<Colony[]>(colonies);
   useEffect(() => {
@@ -176,8 +182,8 @@ export function ColonyProvider({ children }: { children: ReactNode }) {
         const liveInfo = liveSessionMap.get(slug);
         const sessionId = liveInfo?.sessionId ?? null;
         const isRunning = sessionId !== null;
-        const queenProfileId = liveInfo?.queenId ?? historyQueenMap.get(slug) ?? null;
         const queenName = agent.workers?.[0]?.queen_name || "";
+        const queenProfileId = liveInfo?.queenId ?? historyQueenMap.get(slug) ?? (queenName || null);
 
         return {
           id: colonyId,
@@ -192,6 +198,10 @@ export function ColonyProvider({ children }: { children: ReactNode }) {
           sessionCount: agent.session_count,
           runCount: agent.run_count,
           queenName,
+          createdAt: agent.created_at ?? null,
+          lastActive: agent.last_active ?? null,
+          task: agent.workers?.[0]?.task || "",
+          icon: agent.icon ?? null,
         };
       });
 
@@ -264,9 +274,14 @@ export function ColonyProvider({ children }: { children: ReactNode }) {
     // Optimistically remove from UI
     setColonies((prev) => prev.filter((c) => c.id !== colonyId));
     setQueens((prev) => prev.filter((q) => q.colonyId !== colonyId));
-    // Delete on backend (fire-and-forget)
-    agentsApi.deleteAgent(colony.agentPath).catch(() => {});
-  }, []);
+    // Delete on backend, then re-fetch to confirm it's gone
+    try {
+      await agentsApi.deleteAgent(colony.agentPath);
+    } catch {
+      // Deletion failed — re-fetch to restore the colony in the UI
+    }
+    fetchColonies();
+  }, [fetchColonies]);
 
   const refresh = useCallback(() => {
     fetchColonies();
@@ -312,6 +327,8 @@ export function ColonyProvider({ children }: { children: ReactNode }) {
         markVisited,
         deleteColony,
         refresh,
+        userAvatarVersion,
+        bumpUserAvatar,
       }}
     >
       {children}

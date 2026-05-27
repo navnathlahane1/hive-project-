@@ -12,14 +12,21 @@ export interface LiveSession {
   loaded_at: number;
   uptime_seconds: number;
   intro_message?: string;
-  /** Queen operating phase — "planning", "building", "staging", or "running" */
-  queen_phase?: "planning" | "building" | "staging" | "running" | "independent";
+  /** Queen operating phase — "independent" (DM), "incubating" (drafting a
+   *  colony spec after the readiness eval approved), "working" (workers
+   *  running), or "reviewing" (workers done) */
+  queen_phase?: "independent" | "incubating" | "working" | "reviewing";
   /** Whether the queen's LLM supports image content in messages */
   queen_supports_images?: boolean;
   /** Selected queen identity ID (e.g. "queen_technology") */
   queen_id?: string | null;
   /** Selected queen display name (e.g. "Alexandra") */
   queen_name?: string | null;
+  /** True after the user has clicked into a colony spawned from this DM —
+   *  /chat returns 409 until the user compacts and forks into a new session. */
+  colony_spawned?: boolean;
+  /** Name of the colony that locked this session (set with colony_spawned). */
+  spawned_colony_name?: string | null;
   /** Present in 409 conflict responses when worker is still loading */
   loading?: boolean;
 }
@@ -55,6 +62,12 @@ export interface EntryPoint {
   task?: string;
   /** Seconds until the next timer fire (only present for timer entry points). */
   next_fire_in?: number;
+  /** Absolute wall-clock time of the next timer fire (epoch ms). */
+  next_fire_at?: number;
+  /** Number of times this trigger has fired during the session's lifetime. */
+  fire_count?: number;
+  /** Wall-clock time of the most recent fire (epoch ms). */
+  last_fired_at?: number;
 }
 
 export interface WorkerEntry {
@@ -73,6 +86,7 @@ export interface DiscoverEntry {
   name: string;
   description: string;
   category: string;
+  created_at?: string | null;
   session_count: number;
   run_count: number;
   node_count: number;
@@ -80,6 +94,7 @@ export interface DiscoverEntry {
   tags: string[];
   last_active: string | null;
   is_loaded: boolean;
+  icon?: string | null;
   workers: WorkerEntry[];
 }
 
@@ -264,6 +279,7 @@ export type EventTypeName =
   | "colony_created"
   | "credentials_required"
   | "queen_phase_changed"
+  | "colony_fork_marker"
   | "subagent_report"
   | "trigger_available"
   | "trigger_activated"
@@ -271,7 +287,13 @@ export type EventTypeName =
   | "trigger_fired"
   | "trigger_removed"
   | "trigger_updated"
-  | "queen_identity_selected";
+  | "queen_identity_selected"
+  | "task_created"
+  | "task_updated"
+  | "task_deleted"
+  | "task_list_reset"
+  | "task_list_reattach_mismatch"
+  | "colony_template_assignment";
 
 export interface AgentEvent {
   type: EventTypeName;

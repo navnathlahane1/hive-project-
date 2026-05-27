@@ -24,12 +24,12 @@ def test_default_models_exist_in_each_provider_catalogue():
 
 
 def test_find_model_returns_curated_token_limits():
-    model = model_catalog.find_model("openai", "gpt-5.4")
+    model = model_catalog.find_model("openai", "gpt-5.5")
 
     assert model is not None
-    assert model["label"] == "GPT-5.4 - Best intelligence"
+    assert model["label"] == "GPT-5.5 - Frontier coding + reasoning"
     assert model["max_tokens"] == 128000
-    assert model["max_context_tokens"] == 960000
+    assert model["max_context_tokens"] == 1050000
 
 
 def test_anthropic_curated_limits_track_documented_caps_with_safe_input_budget():
@@ -67,14 +67,11 @@ def test_cerebras_catalog_tracks_public_models_endpoint():
     assert cerebras_default == "gpt-oss-120b"
     assert [model["id"] for model in cerebras_models] == [
         "gpt-oss-120b",
-        "llama3.1-8b",
         "zai-glm-4.7",
         "qwen-3-235b-a22b-instruct-2507",
     ]
-    assert cerebras_models[0]["max_tokens"] == 40960
-    assert cerebras_models[0]["max_context_tokens"] == 131072
-    assert cerebras_models[1]["max_tokens"] == 8192
-    assert cerebras_models[1]["max_context_tokens"] == 32768
+    assert all(model["max_tokens"] == 40960 for model in cerebras_models)
+    assert all(model["max_context_tokens"] == 131072 for model in cerebras_models)
 
 
 def test_minimax_catalog_tracks_current_non_legacy_text_models():
@@ -84,12 +81,10 @@ def test_minimax_catalog_tracks_current_non_legacy_text_models():
     assert minimax_default == "MiniMax-M2.7"
     assert [model["id"] for model in minimax_models] == [
         "MiniMax-M2.7",
-        "MiniMax-M2.7-highspeed",
         "MiniMax-M2.5",
-        "MiniMax-M2.5-highspeed",
     ]
-    assert all(model["max_context_tokens"] == 204800 for model in minimax_models)
-    assert all(model["max_tokens"] == 32768 for model in minimax_models)
+    assert all(model["max_context_tokens"] == 180000 for model in minimax_models)
+    assert all(model["max_tokens"] == 40960 for model in minimax_models)
 
 
 def test_mistral_catalog_tracks_current_curated_models():
@@ -130,15 +125,22 @@ def test_deepseek_catalog_tracks_current_api_models():
     deepseek_default = model_catalog.get_default_models()["deepseek"]
     deepseek_models = model_catalog.get_models_catalogue()["deepseek"]
 
-    assert deepseek_default == "deepseek-chat"
+    assert deepseek_default == "deepseek-v4-pro"
     assert [model["id"] for model in deepseek_models] == [
-        "deepseek-chat",
+        "deepseek-v4-pro",
+        "deepseek-v4-flash",
         "deepseek-reasoner",
     ]
-    assert deepseek_models[0]["max_tokens"] == 8192
-    assert deepseek_models[0]["max_context_tokens"] == 128000
-    assert deepseek_models[1]["max_tokens"] == 64000
-    assert deepseek_models[1]["max_context_tokens"] == 128000
+    # V4 family — 1M context, 384k max output, mirrors api-docs.deepseek.com pricing.
+    assert deepseek_models[0]["max_tokens"] == 384000
+    assert deepseek_models[0]["max_context_tokens"] == 1000000
+    assert deepseek_models[0]["pricing_usd_per_mtok"]["input"] == 1.74
+    assert deepseek_models[0]["pricing_usd_per_mtok"]["output"] == 3.48
+    assert deepseek_models[1]["pricing_usd_per_mtok"]["input"] == 0.14
+    assert deepseek_models[1]["pricing_usd_per_mtok"]["output"] == 0.28
+    # Legacy reasoner kept for back-compat while users migrate.
+    assert deepseek_models[2]["max_tokens"] == 64000
+    assert deepseek_models[2]["max_context_tokens"] == 128000
 
 
 def test_openrouter_catalog_tracks_current_frontier_set():
@@ -151,21 +153,25 @@ def test_openrouter_catalog_tracks_current_frontier_set():
         "anthropic/claude-sonnet-4.6",
         "anthropic/claude-opus-4.6",
         "google/gemini-3.1-pro-preview-customtools",
-        "deepseek/deepseek-v3.2",
+        "qwen/qwen3.6-plus",
+        "z-ai/glm-5v-turbo",
+        "z-ai/glm-5.1",
+        "minimax/minimax-m2.7",
+        "xiaomi/mimo-v2-pro",
     ]
     assert openrouter_models[0]["max_tokens"] == 128000
-    assert openrouter_models[0]["max_context_tokens"] == 922000
-    assert openrouter_models[1]["max_context_tokens"] == 936000
+    assert openrouter_models[0]["max_context_tokens"] == 872000
+    assert openrouter_models[1]["max_context_tokens"] == 872000
     assert openrouter_models[2]["max_context_tokens"] == 872000
-    assert openrouter_models[3]["max_context_tokens"] == 1048576
-    assert openrouter_models[4]["max_context_tokens"] == 163840
+    assert openrouter_models[3]["max_context_tokens"] == 872000
+    assert openrouter_models[4]["max_context_tokens"] == 240000
 
 
 def test_find_model_any_provider_returns_provider_and_model():
-    provider_id, model = model_catalog.find_model_any_provider("google/gemini-2.5-pro")
+    provider_id, model = model_catalog.find_model_any_provider("google/gemini-3.1-pro-preview-customtools")
 
     assert provider_id == "openrouter"
-    assert model["max_context_tokens"] == 900000
+    assert model["max_context_tokens"] == 872000
 
 
 def test_get_preset_returns_subscription_specific_limits():
@@ -184,8 +190,8 @@ def test_minimax_preset_uses_current_default_model():
 
     assert preset is not None
     assert preset["model"] == "MiniMax-M2.7"
-    assert preset["max_tokens"] == 32768
-    assert preset["max_context_tokens"] == 204800
+    assert preset["max_tokens"] == 40960
+    assert preset["max_context_tokens"] == 180800
 
 
 def test_load_model_catalog_rejects_duplicate_model_ids(tmp_path, monkeypatch):

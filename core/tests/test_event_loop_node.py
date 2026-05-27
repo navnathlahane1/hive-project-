@@ -13,8 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from framework.agent_loop.agent_loop import AgentLoop as EventLoopNode
-from framework.agent_loop.agent_loop import OutputAccumulator
+from framework.agent_loop.agent_loop import AgentLoop as EventLoopNode, OutputAccumulator
 from framework.agent_loop.conversation import NodeConversation
 from framework.agent_loop.internals.types import JudgeProtocol, JudgeVerdict, LoopConfig
 from framework.host.event_bus import EventBus, EventType
@@ -25,8 +24,7 @@ from framework.llm.stream_events import (
     TextDeltaEvent,
     ToolCallEvent,
 )
-from framework.orchestrator.node import DataBuffer, NodeContext, NodeProtocol, NodeSpec
-from framework.server.session_manager import Session, SessionManager
+from framework.orchestrator.node import DataBuffer, NodeContext, NodeSpec
 from framework.storage.conversation_store import FileConversationStore
 from framework.tracker.decision_tracker import DecisionTracker as Runtime
 
@@ -42,6 +40,8 @@ class MockStreamingLLM(LLMProvider):
     Cycles back to the beginning if more calls are made than scenarios.
     """
 
+    model: str = "mock"
+
     def __init__(self, scenarios: list[list] | None = None):
         self.scenarios = scenarios or []
         self._call_index = 0
@@ -53,6 +53,7 @@ class MockStreamingLLM(LLMProvider):
         system: str = "",
         tools: list[Tool] | None = None,
         max_tokens: int = 4096,
+        **kwargs,
     ) -> AsyncIterator:
         self.stream_calls.append({"messages": messages, "system": system, "tools": tools})
         if not self.scenarios:
@@ -75,9 +76,7 @@ def text_scenario(text: str, input_tokens: int = 10, output_tokens: int = 5) -> 
     """Build a stream scenario that produces text and finishes."""
     return [
         TextDeltaEvent(content=text, snapshot=text),
-        FinishEvent(
-            stop_reason="stop", input_tokens=input_tokens, output_tokens=output_tokens, model="mock"
-        ),
+        FinishEvent(stop_reason="stop", input_tokens=input_tokens, output_tokens=output_tokens, model="mock"),
     ]
 
 
@@ -91,12 +90,8 @@ def tool_call_scenario(
     events = []
     if text:
         events.append(TextDeltaEvent(content=text, snapshot=text))
-    events.append(
-        ToolCallEvent(tool_use_id=tool_use_id, tool_name=tool_name, tool_input=tool_input)
-    )
-    events.append(
-        FinishEvent(stop_reason="tool_calls", input_tokens=10, output_tokens=5, model="mock")
-    )
+    events.append(ToolCallEvent(tool_use_id=tool_use_id, tool_name=tool_name, tool_input=tool_input))
+    events.append(FinishEvent(stop_reason="tool_calls", input_tokens=10, output_tokens=5, model="mock"))
     return events
 
 
@@ -263,9 +258,7 @@ class TestJudgeIntegration:
         llm = MockStreamingLLM(scenarios=[text_scenario("Attempt")])
 
         judge = AsyncMock(spec=JudgeProtocol)
-        judge.evaluate = AsyncMock(
-            return_value=JudgeVerdict(action="ESCALATE", feedback="Tone violation")
-        )
+        judge.evaluate = AsyncMock(return_value=JudgeVerdict(action="ESCALATE", feedback="Tone violation"))
 
         ctx = build_ctx(runtime, node_spec, buffer, llm)
         node = EventLoopNode(judge=judge, config=LoopConfig(max_iterations=5))
@@ -458,7 +451,15 @@ class TestQueenInteractionBlocking:
             scenarios=[
                 tool_call_scenario(
                     "ask_user",
-                    {"question": "Waiting...", "options": ["Continue", "Stop"]},
+                    {
+                        "questions": [
+                            {
+                                "id": "q1",
+                                "prompt": "Waiting...",
+                                "options": ["Continue", "Stop"],
+                            }
+                        ]
+                    },
                     tool_use_id="ask_1",
                 ),
             ]
@@ -484,7 +485,15 @@ class TestQueenInteractionBlocking:
             scenarios=[
                 tool_call_scenario(
                     "ask_user",
-                    {"question": "Hello!", "options": ["Yes", "No"]},
+                    {
+                        "questions": [
+                            {
+                                "id": "q1",
+                                "prompt": "Hello!",
+                                "options": ["Yes", "No"],
+                            }
+                        ]
+                    },
                     tool_use_id="ask_1",
                 ),
             ]
@@ -528,13 +537,9 @@ class TestQueenInteractionBlocking:
         llm = MockStreamingLLM(
             scenarios=[
                 [
-                    ToolCallEvent(
-                        tool_use_id="tool_1", tool_name="search", tool_input={"q": "test"}
-                    ),
+                    ToolCallEvent(tool_use_id="tool_1", tool_name="search", tool_input={"q": "test"}),
                     ToolCallEvent(tool_use_id="ask_1", tool_name="ask_user", tool_input={}),
-                    FinishEvent(
-                        stop_reason="tool_calls", input_tokens=10, output_tokens=5, model="mock"
-                    ),
+                    FinishEvent(stop_reason="tool_calls", input_tokens=10, output_tokens=5, model="mock"),
                 ],
                 text_scenario("Done"),
             ]
@@ -568,9 +573,7 @@ class TestQueenInteractionBlocking:
         assert llm._call_index >= 2
 
     @pytest.mark.asyncio
-    async def test_ask_user_not_available_for_workers_even_with_legacy_client_facing(
-        self, runtime, buffer
-    ):
+    async def test_ask_user_not_available_for_workers_even_with_legacy_client_facing(self, runtime, buffer):
         """Workers should not receive ask_user even if legacy client_facing=True is set."""
         spec = NodeSpec(
             id="internal",
@@ -591,7 +594,6 @@ class TestQueenInteractionBlocking:
         for call in llm.stream_calls:
             tool_names = [t.name for t in (call["tools"] or [])]
             assert "ask_user" not in tool_names
-            assert "ask_user_multiple" not in tool_names
             assert "escalate" in tool_names
 
     @pytest.mark.asyncio
@@ -707,6 +709,7 @@ class TestWriteThroughPersistence:
         parts = await store.read_parts()
         assert len(parts) >= 2  # at least initial user msg + assistant msg
 
+
 class TestCrashRecovery:
     @pytest.mark.asyncio
     async def test_restore_from_checkpoint(self, tmp_path, runtime, node_spec, buffer):
@@ -750,9 +753,7 @@ class TestCrashRecovery:
         assert result.output.get("result") == "partial_value"
 
     @pytest.mark.asyncio
-    async def test_restore_reblocks_pending_user_input_instead_of_continuing(
-        self, tmp_path, runtime, buffer
-    ):
+    async def test_restore_reblocks_pending_user_input_instead_of_continuing(self, tmp_path, runtime, buffer):
         """A restored queen wait should re-emit the question, not self-continue."""
         store = FileConversationStore(tmp_path / "conv")
         conv = NodeConversation(
@@ -770,7 +771,9 @@ class TestCrashRecovery:
                     "type": "function",
                     "function": {
                         "name": "ask_user",
-                        "arguments": '{"question":"What city?","options":["Seattle","Chicago"]}',
+                        "arguments": (
+                            '{"questions":[{"id":"city","prompt":"What city?","options":["Seattle","Chicago"]}]}'
+                        ),
                     },
                 }
             ],
@@ -782,9 +785,13 @@ class TestCrashRecovery:
                 "iteration": 4,
                 "next_seq": conv.next_seq,
                 "pending_input": {
-                    "prompt": "What city?",
-                    "options": ["Seattle", "Chicago"],
-                    "questions": None,
+                    "questions": [
+                        {
+                            "id": "city",
+                            "prompt": "What city?",
+                            "options": ["Seattle", "Chicago"],
+                        }
+                    ],
                     "emit_client_request": True,
                 },
             }
@@ -824,7 +831,7 @@ class TestCrashRecovery:
         assert result.success is True
         assert llm._call_index == 0
         assert len(input_events) == 1
-        assert input_events[0].data["prompt"] == "What city?"
+        assert input_events[0].data["questions"][0]["prompt"] == "What city?"
 
     @pytest.mark.asyncio
     @pytest.mark.skip(
@@ -836,9 +843,7 @@ class TestCrashRecovery:
             "live manual flow. Unskip once the legacy restore is fixed."
         )
     )
-    async def test_restore_legacy_unphased_assistant_message_preserves_store(
-        self, tmp_path, runtime, buffer
-    ):
+    async def test_restore_legacy_unphased_assistant_message_preserves_store(self, tmp_path, runtime, buffer):
         """Legacy queen stores without phase_id should resume instead of being cleared.
 
         The queen node uses skip_judge=True (forever-alive conversational
@@ -904,9 +909,7 @@ class TestCrashRecovery:
         assert len(llm.stream_calls) == 1
         assert [m["role"] for m in llm.stream_calls[0]["messages"]] == ["assistant", "user"]
         assert llm.stream_calls[0]["messages"][0]["content"] == "[Error: previous turn failed.]"
-        assert llm.stream_calls[0]["messages"][1]["content"] == (
-            "[Continue working on your current task.]"
-        )
+        assert llm.stream_calls[0]["messages"][1]["content"] == ("[Continue working on your current task.]")
 
         restored = await NodeConversation.restore(store, phase_id="queen")
         assert restored is not None
@@ -1069,13 +1072,15 @@ class ErrorThenSuccessLLM(LLMProvider):
     Used to test the retry-with-backoff wrapper around _run_single_turn().
     """
 
+    model: str = "mock"
+
     def __init__(self, error: Exception, fail_count: int, success_scenario: list):
         self.error = error
         self.fail_count = fail_count
         self.success_scenario = success_scenario
         self._call_index = 0
 
-    async def stream(self, messages, system="", tools=None, max_tokens=4096):
+    async def stream(self, messages, system="", tools=None, max_tokens=4096, **kwargs):
         call_num = self._call_index
         self._call_index += 1
         if call_num < self.fail_count:
@@ -1195,7 +1200,9 @@ class TestTransientErrorRetry:
         call_index = 0
 
         class StreamErrorThenSuccessLLM(LLMProvider):
-            async def stream(self, messages, system="", tools=None, max_tokens=4096):
+            model: str = "mock"
+
+            async def stream(self, messages, system="", tools=None, max_tokens=4096, **kwargs):
                 nonlocal call_index
                 idx = call_index
                 call_index += 1
@@ -1257,6 +1264,7 @@ class TestTransientErrorRetry:
         assert len(retry_events) == 1
         assert retry_events[0].data["retry_count"] == 1
 
+
 class TestIsTransientError:
     """Unit tests for _is_transient_error() classification."""
 
@@ -1314,16 +1322,12 @@ class TestFingerprintToolCalls:
             {"tool_name": "fetch", "tool_input": {"url": "b"}},
             {"tool_name": "search", "tool_input": {"q": "a"}},
         ]
-        assert EventLoopNode._fingerprint_tool_calls(r1) != (
-            EventLoopNode._fingerprint_tool_calls(r2)
-        )
+        assert EventLoopNode._fingerprint_tool_calls(r1) != (EventLoopNode._fingerprint_tool_calls(r2))
 
     def test_sort_keys_deterministic(self):
         r1 = [{"tool_name": "t", "tool_input": {"b": 2, "a": 1}}]
         r2 = [{"tool_name": "t", "tool_input": {"a": 1, "b": 2}}]
-        assert EventLoopNode._fingerprint_tool_calls(r1) == EventLoopNode._fingerprint_tool_calls(
-            r2
-        )
+        assert EventLoopNode._fingerprint_tool_calls(r1) == EventLoopNode._fingerprint_tool_calls(r2)
 
 
 class TestIsToolDoomLoop:
@@ -1367,10 +1371,12 @@ class TestIsToolDoomLoop:
 class ToolRepeatLLM(LLMProvider):
     """LLM that produces identical tool calls across outer iterations.
 
-    Alternates: even calls → tool call, odd calls → text (exits inner loop).
+    Alternates: even calls -> tool call, odd calls -> text (exits inner loop).
     This ensures each outer iteration = 2 LLM calls with 1 tool executed.
     After tool_turns outer iterations, always returns text.
     """
+
+    model: str = "mock"
 
     def __init__(
         self,
@@ -1385,7 +1391,7 @@ class ToolRepeatLLM(LLMProvider):
         self.final_text = final_text
         self._call_index = 0
 
-    async def stream(self, messages, system="", tools=None, max_tokens=4096):
+    async def stream(self, messages, system="", tools=None, max_tokens=4096, **kwargs):
         idx = self._call_index
         self._call_index += 1
         # Which outer iteration we're in (2 calls per iteration)
@@ -1614,6 +1620,8 @@ class TestToolDoomLoopIntegration:
         call_idx = 0
 
         class DiffArgsLLM(LLMProvider):
+            model: str = "mock"
+
             async def stream(self, messages, **kwargs):
                 nonlocal call_idx
                 idx = call_idx
@@ -1851,12 +1859,8 @@ def _multi_tool_scenario(*calls: tuple[str, dict, str]) -> list:
     """
     events: list = []
     for name, inp, uid in calls:
-        events.append(
-            ToolCallEvent(tool_use_id=uid, tool_name=name, tool_input=inp)
-        )
-    events.append(
-        FinishEvent(stop_reason="tool_calls", input_tokens=10, output_tokens=5, model="mock")
-    )
+        events.append(ToolCallEvent(tool_use_id=uid, tool_name=name, tool_input=inp))
+    events.append(FinishEvent(stop_reason="tool_calls", input_tokens=10, output_tokens=5, model="mock"))
     return events
 
 
@@ -1864,9 +1868,7 @@ class TestToolConcurrencyPartition:
     """Gap 5: safe tools run in parallel, unsafe tools serialize after them."""
 
     @pytest.mark.asyncio
-    async def test_safe_tools_overlap_unsafe_tools_do_not(
-        self, runtime, node_spec, buffer
-    ):
+    async def test_safe_tools_overlap_unsafe_tools_do_not(self, runtime, node_spec, buffer):
         """A turn with (safe, safe, unsafe) schedules safes in parallel and
         runs unsafe strictly after both safes have started."""
         scenario = _multi_tool_scenario(
@@ -1935,9 +1937,7 @@ class TestToolConcurrencyPartition:
         assert starts["call_3"] >= ends["call_2"]
 
     @pytest.mark.asyncio
-    async def test_serial_exception_cascades_cancel_siblings(
-        self, runtime, node_spec, buffer
-    ):
+    async def test_serial_exception_cascades_cancel_siblings(self, runtime, node_spec, buffer):
         """When an unsafe tool raises, the remaining unsafe siblings are
         cancelled with a clear error rather than silently executed."""
         scenario = _multi_tool_scenario(
@@ -1981,9 +1981,7 @@ class TestToolConcurrencyPartition:
         assert executed == ["call_1"]
 
     @pytest.mark.asyncio
-    async def test_safe_tool_starts_before_finish_event(
-        self, runtime, node_spec, buffer
-    ):
+    async def test_safe_tool_starts_before_finish_event(self, runtime, node_spec, buffer):
         """Gap 1: a concurrency-safe tool must start executing while the
         stream is still in flight, not after the final FinishEvent.
 
@@ -1997,10 +1995,12 @@ class TestToolConcurrencyPartition:
         delay = 0.25
 
         class SlowStreamLLM(LLMProvider):
+            model: str = "mock"
+
             def __init__(self):
                 self._calls = 0
 
-            async def stream(self, messages, system="", tools=None, max_tokens=4096):
+            async def stream(self, messages, system="", tools=None, max_tokens=4096, **kwargs):
                 self._calls += 1
                 if self._calls == 1:
                     # Emit the tool call, stall, then finish.
@@ -2086,9 +2086,7 @@ class TestToolConcurrencyPartition:
         assert turn_ended - turn_started >= delay
 
     @pytest.mark.asyncio
-    async def test_soft_error_does_not_cascade(
-        self, runtime, node_spec, buffer
-    ):
+    async def test_soft_error_does_not_cascade(self, runtime, node_spec, buffer):
         """A ToolResult with is_error=True (e.g. 'file not found') is a
         normal return and must NOT cancel subsequent serial siblings - the
         model needs to see all tool errors to decide what to do next."""
@@ -2133,3 +2131,129 @@ class TestToolConcurrencyPartition:
 
         # Both tools must have run: soft errors don't cascade.
         assert executed == ["call_1", "call_2"]
+
+
+# ===========================================================================
+# Replay detector (warn + execute)
+# ===========================================================================
+
+
+class TestReplayDetector:
+    @pytest.mark.asyncio
+    async def test_replay_emits_event_and_prefixes_result(self, tmp_path, runtime, node_spec, buffer):
+        """Re-emitting a tool call whose prior result succeeded fires the
+        TOOL_CALL_REPLAY_DETECTED event and prepends a steer onto the stored
+        result, but still executes the call (warn + execute)."""
+        node_spec.output_keys = []
+
+        async def tool_exec(tool_use: ToolUse) -> ToolResult:
+            return ToolResult(
+                tool_use_id=tool_use.id,
+                content=f"fresh result for {tool_use.id}",
+                is_error=False,
+            )
+
+        # Turn 1: model calls browser_setup with id=call_1
+        # Turn 2: model calls browser_setup AGAIN with id=call_2 (the replay)
+        # Turn 3: text stop
+        llm = MockStreamingLLM(
+            scenarios=[
+                tool_call_scenario("browser_setup", {}, tool_use_id="call_1"),
+                tool_call_scenario("browser_setup", {}, tool_use_id="call_2"),
+                text_scenario("done"),
+            ]
+        )
+
+        tools = [Tool(name="browser_setup", description="", parameters={})]
+
+        # Capture events from the bus.
+        captured: list[Any] = []
+        bus = EventBus()
+
+        async def _collect(evt):
+            captured.append(evt)
+
+        bus.subscribe([EventType.TOOL_CALL_REPLAY_DETECTED], _collect)
+
+        ctx = build_ctx(
+            runtime,
+            node_spec,
+            buffer,
+            llm,
+            tools=tools,
+            is_subagent_mode=True,
+        )
+        store = FileConversationStore(tmp_path / "conv")
+        node = EventLoopNode(
+            tool_executor=tool_exec,
+            conversation_store=store,
+            event_bus=bus,
+            config=LoopConfig(max_iterations=5),
+        )
+        await node.execute(ctx)
+
+        # Exactly one replay-detected event fired for the second call.
+        assert len(captured) == 1
+        assert captured[0].data["tool_name"] == "browser_setup"
+
+        # The stored tool result for the replay carries the steer prefix,
+        # and the real execution output is preserved.
+        parts = await store.read_parts()
+        tool_msgs = [p for p in parts if p.get("role") == "tool" and p.get("tool_use_id") == "call_2"]
+        assert len(tool_msgs) == 1
+        assert tool_msgs[0]["content"].startswith("[Replay detected: browser_setup")
+        assert "fresh result for call_2" in tool_msgs[0]["content"]
+
+        # The first call's result is untouched.
+        first = [p for p in parts if p.get("role") == "tool" and p.get("tool_use_id") == "call_1"]
+        assert first[0]["content"] == "fresh result for call_1"
+
+    @pytest.mark.asyncio
+    async def test_replay_with_error_prior_does_not_fire(self, tmp_path, runtime, node_spec, buffer):
+        """A prior call that errored does not count as a successful completion,
+        so re-emitting it is legitimate (not a replay)."""
+        node_spec.output_keys = []
+
+        async def tool_exec(tool_use: ToolUse) -> ToolResult:
+            is_err = tool_use.id == "call_1"
+            return ToolResult(
+                tool_use_id=tool_use.id,
+                content=("boom" if is_err else "ok"),
+                is_error=is_err,
+            )
+
+        llm = MockStreamingLLM(
+            scenarios=[
+                tool_call_scenario("flaky", {}, tool_use_id="call_1"),
+                tool_call_scenario("flaky", {}, tool_use_id="call_2"),
+                text_scenario("recovered"),
+            ]
+        )
+        tools = [Tool(name="flaky", description="", parameters={})]
+
+        captured: list[Any] = []
+        bus = EventBus()
+
+        async def _collect(evt):
+            captured.append(evt)
+
+        bus.subscribe([EventType.TOOL_CALL_REPLAY_DETECTED], _collect)
+
+        ctx = build_ctx(
+            runtime,
+            node_spec,
+            buffer,
+            llm,
+            tools=tools,
+            is_subagent_mode=True,
+        )
+        store = FileConversationStore(tmp_path / "conv")
+        node = EventLoopNode(
+            tool_executor=tool_exec,
+            conversation_store=store,
+            event_bus=bus,
+            config=LoopConfig(max_iterations=5),
+        )
+        await node.execute(ctx)
+
+        assert captured == []

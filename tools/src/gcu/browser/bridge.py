@@ -80,6 +80,174 @@ async def _adaptive_poll_sleep(elapsed_s: float) -> None:
 _interaction_highlights: dict[int, dict] = {}
 
 
+def clear_tab_highlights(tab_ids) -> None:
+    """Drop cached interaction highlights for the given tab_ids.
+
+    Called when a profile's context is destroyed so stale highlight
+    rects can't reappear on a later tab that Chrome happens to assign
+    the same id. Accepts a single id or any iterable.
+    """
+    if isinstance(tab_ids, int):
+        tab_ids = (tab_ids,)
+    for tid in tab_ids:
+        _interaction_highlights.pop(tid, None)
+
+
+# Compact descriptor of the focused element. Returned by both click()
+# and click_coordinate() so the agent can verify it focused what it
+# intended. When the outer document's activeElement is an <iframe>,
+# we recurse into the iframe's document (same-origin only) so the
+# response describes the real inner element — otherwise the agent
+# always sees {tag: "iframe"} and can't tell whether it hit the
+# composer or something else inside the frame (e.g. a sidebar item
+# in LinkedIn's #interop-outlet messaging overlay).
+# Diagnostic probe for the Y-offset hunt. Returns the element under
+# the (x, y) the click is about to hit, plus its bounding rect and
+# the click's offset relative to that rect. If clicks are landing on
+# the wrong element or near a rect boundary, we'll see it in the log
+# without having to ask the agent what it intended to click.
+_HIT_ELEMENT_JS = """
+(function(x, y) {
+    function describe(el) {
+        if (!el) return null;
+        var rect = el.getBoundingClientRect();
+        return {
+            tag: el.tagName ? el.tagName.toLowerCase() : null,
+            id: el.id || null,
+            className: typeof el.className === 'string' ? el.className.substring(0, 120) : null,
+            role: el.getAttribute ? el.getAttribute('role') : null,
+            text: ((el.innerText || el.textContent || '') + '').substring(0, 80),
+            rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+        };
+    }
+    var topEl = document.elementFromPoint(x, y);
+    var stack = [];
+    if (typeof document.elementsFromPoint === 'function') {
+        var els = document.elementsFromPoint(x, y);
+        for (var i = 0; i < Math.min(els.length, 4); i++) {
+            stack.push(describe(els[i]));
+        }
+    } else {
+        stack.push(describe(topEl));
+    }
+    // Vertical-stripe sweep: query elementFromPoint at y±5 and y±15
+    // so we can detect "click is just barely outside the element a
+    // human would have hit". Records only tag+text for compactness.
+    function brief(el) {
+        if (!el) return null;
+        return {
+            tag: el.tagName ? el.tagName.toLowerCase() : null,
+            text: ((el.innerText || el.textContent || '') + '').substring(0, 40)
+        };
+    }
+    var sweep = {};
+    [-15, -5, 5, 15].forEach(function (dy) {
+        sweep['y' + (dy >= 0 ? '+' : '') + dy] = brief(document.elementFromPoint(x, y + dy));
+    });
+    var hit = describe(topEl);
+    var offsetInRect = null;
+    if (hit && hit.rect && hit.rect.width > 0 && hit.rect.height > 0) {
+        offsetInRect = {
+            xFrac: (x - hit.rect.x) / hit.rect.width,
+            yFrac: (y - hit.rect.y) / hit.rect.height,
+            dxFromCenter: x - (hit.rect.x + hit.rect.width / 2),
+            dyFromCenter: y - (hit.rect.y + hit.rect.height / 2)
+        };
+    }
+    return {
+        clickPoint: { x: x, y: y },
+        viewport: { w: window.innerWidth, h: window.innerHeight, sx: window.scrollX, sy: window.scrollY },
+        hit: hit,
+        stack: stack,
+        sweep: sweep,
+        offsetInRect: offsetInRect
+    };
+})
+"""
+
+
+# Diagnostic probe — installs viewport/visibility listeners on the page
+# and posts their observations through console.info so the CDP event
+# channel (Runtime.consoleAPICalled) forwards them to our telemetry.
+# Idempotent via ``window.__hive_vp_instrumented``.
+_HIVE_VP_PROBE_JS = """
+(function () {
+  if (window.__hive_vp_instrumented) return;
+  window.__hive_vp_instrumented = true;
+  function sample(kind) {
+    try {
+      console.info('[hive_vp]', JSON.stringify({
+        kind: kind,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        visualW: window.visualViewport && window.visualViewport.width,
+        visualH: window.visualViewport && window.visualViewport.height,
+        docHidden: document.hidden,
+        visibilityState: document.visibilityState,
+        scrollX: window.scrollX,
+        scrollY: window.scrollY,
+        dpr: window.devicePixelRatio,
+        ts: Date.now()
+      }));
+    } catch (e) {}
+  }
+  sample('init');
+  window.addEventListener('resize', function () { sample('resize'); });
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', function () { sample('visualResize'); });
+  }
+  document.addEventListener('visibilitychange', function () { sample('visibility'); });
+})();
+"""
+
+
+_FOCUSED_ELEMENT_JS = """
+(function() {
+    function describe(el) {
+        var rect = el.getBoundingClientRect();
+        var attrs = {};
+        for (var i = 0; i < el.attributes.length && i < 10; i++) {
+            attrs[el.attributes[i].name] = el.attributes[i].value.substring(0, 200);
+        }
+        return {
+            tag: el.tagName.toLowerCase(),
+            id: el.id || null,
+            className: el.className || null,
+            name: el.getAttribute('name') || null,
+            type: el.getAttribute('type') || null,
+            role: el.getAttribute('role') || null,
+            contenteditable: el.getAttribute('contenteditable') || null,
+            text: (el.innerText || '').substring(0, 200),
+            value: (el.value !== undefined ? String(el.value).substring(0, 200) : null),
+            attributes: attrs,
+            rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+        };
+    }
+    var el = document.activeElement;
+    if (!el || el === document.body) return null;
+    // Descend into same-origin iframes. Capped at 5 levels of
+    // nesting to bound cost. Cross-origin frames throw on
+    // contentDocument access → we catch and report the outermost
+    // iframe instead.
+    var framePath = [];
+    var depth = 0;
+    while (el && (el.tagName === 'IFRAME' || el.tagName === 'FRAME') && depth < 5) {
+        framePath.push(el.id || el.getAttribute('data-testid') || el.tagName.toLowerCase());
+        var innerDoc = null;
+        try { innerDoc = el.contentDocument; } catch (e) { innerDoc = null; }
+        if (!innerDoc) break;
+        var innerActive = innerDoc.activeElement;
+        if (!innerActive || innerActive === innerDoc.body) break;
+        el = innerActive;
+        depth++;
+    }
+    var out = describe(el);
+    if (framePath.length) out.inFrame = framePath;
+    return out;
+})()
+"""
+
+
 def _get_active_profile() -> str:
     """Get the current active profile from context variable."""
     try:
@@ -114,8 +282,7 @@ class BeelineBridge:
             import websockets
         except ImportError:
             logger.warning(
-                "websockets not installed — Chrome extension bridge disabled. "
-                "Install with: uv pip install websockets"
+                "websockets not installed — Chrome extension bridge disabled. Install with: uv pip install websockets"
             )
             return
 
@@ -133,9 +300,7 @@ class BeelineBridge:
                 "127.0.0.1",
                 port,
                 logger=null_logger,
-                max_size=50
-                * 1024
-                * 1024,  # 50 MB — CDP responses (AX tree, screenshots) can be large
+                max_size=50 * 1024 * 1024,  # 50 MB — CDP responses (AX tree, screenshots) can be large
             )
             logger.info("Beeline bridge listening on ws://127.0.0.1:%d", port)
         except OSError as e:
@@ -186,9 +351,7 @@ class BeelineBridge:
                 pass
             self._status_server = None
 
-    async def _http_status_handler(
-        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
-    ) -> None:
+    async def _http_status_handler(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """Minimal asyncio TCP handler serving HTTP GET /status on the status port."""
         try:
             raw = await asyncio.wait_for(reader.read(512), timeout=2.0)
@@ -216,9 +379,7 @@ class BeelineBridge:
                     b"\r\n"
                 )
             else:
-                response = (
-                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
+                response = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             writer.write(response)
             await writer.drain()
         except Exception:
@@ -242,19 +403,32 @@ class BeelineBridge:
                     log_connection_event("hello", {"version": msg.get("version")})
                     continue
 
+                if msg.get("type") == "cdp_event":
+                    # Unsolicited CDP event forwarded by the extension.
+                    # Narrow diagnostic channel — see FORWARDED_CDP_EVENTS
+                    # in browser-extension/background.js. We pick out
+                    # the [hive_vp] console probe as a structured
+                    # viewport_event telemetry entry and also log the
+                    # raw event for correlation with page lifecycle.
+                    try:
+                        self._handle_cdp_event(
+                            msg.get("tabId"),
+                            msg.get("method", ""),
+                            msg.get("params") or {},
+                        )
+                    except Exception:
+                        pass
+                    continue
+
                 msg_id = msg.get("id")
                 if msg_id and msg_id in self._pending:
                     fut = self._pending.pop(msg_id)
                     if not fut.done():
                         if "error" in msg:
-                            log_bridge_message(
-                                "recv", "response", msg_id=msg_id, error=msg["error"]
-                            )
+                            log_bridge_message("recv", "response", msg_id=msg_id, error=msg["error"])
                             fut.set_exception(RuntimeError(msg["error"]))
                         else:
-                            log_bridge_message(
-                                "recv", "response", msg_id=msg_id, result=msg.get("result")
-                            )
+                            log_bridge_message("recv", "response", msg_id=msg_id, result=msg.get("result"))
                             fut.set_result(msg.get("result", {}))
         except Exception:
             pass
@@ -269,6 +443,144 @@ class BeelineBridge:
                     if not fut.done():
                         fut.cancel()
                 self._pending.clear()
+
+    def _handle_cdp_event(self, tab_id: int | None, method: str, params: dict) -> None:
+        """Decode a CDP event forwarded from the extension and route it
+        to telemetry. Keep this method sync and best-effort — a bad
+        event must never break the bridge's read loop.
+
+        Runtime.consoleAPICalled with our ``[hive_vp]`` prefix is
+        split off as a structured ``viewport_event`` entry so the
+        reader can ``grep`` it without touching the raw console log.
+        All other forwarded events are logged verbatim under
+        ``cdp_event`` so we can correlate viewport changes with
+        lifecycle / resize / target-info events.
+        """
+        from .telemetry import write_log
+
+        if method == "Runtime.consoleAPICalled":
+            args = params.get("args") or []
+            first = args[0].get("value") if args and isinstance(args[0], dict) else None
+            payload = args[1].get("value") if len(args) >= 2 and isinstance(args[1], dict) else None
+
+            # Structured [hive_vp] viewport probe → viewport_event
+            if first == "[hive_vp]" and isinstance(payload, str):
+                try:
+                    parsed = json.loads(payload)
+                except Exception:
+                    parsed = {"_raw": payload}
+                write_log(
+                    {
+                        "type": "viewport_event",
+                        "tab_id": tab_id,
+                        **parsed,
+                    }
+                )
+                return
+
+            # Attach-time canary → attach_canary (proves extension
+            # forwarder is alive end-to-end).
+            if first == "[hive_attach_canary]" and isinstance(payload, str):
+                try:
+                    parsed = json.loads(payload)
+                except Exception:
+                    parsed = {"_raw": payload}
+                write_log(
+                    {
+                        "type": "attach_canary",
+                        "tab_id": tab_id,
+                        **parsed,
+                    }
+                )
+                return
+
+            # Everything else — keep a compact row so we can tell
+            # whether ANY console output is flowing through the
+            # pipe. Truncate each arg so a chatty page can't flood
+            # the log.
+            compact = []
+            for a in args[:4]:
+                if not isinstance(a, dict):
+                    continue
+                v = a.get("value")
+                if isinstance(v, str):
+                    compact.append(v[:120])
+                elif v is not None:
+                    compact.append(str(v)[:120])
+            write_log(
+                {
+                    "type": "cdp_event",
+                    "tab_id": tab_id,
+                    "method": method,
+                    "level": params.get("type"),
+                    "args": compact,
+                }
+            )
+            return
+
+        # Other forwarded events (Page.lifecycleEvent, frameResized,
+        # frameNavigated, Target.targetInfoChanged) are rare and high
+        # signal — keep the full param dict but truncate strings.
+        write_log(
+            {
+                "type": "cdp_event",
+                "tab_id": tab_id,
+                "method": method,
+                "params": params,
+            }
+        )
+
+        # Main-frame navigation wipes the previous document's scripts.
+        # Our [hive_vp] probe's event listeners die with it. Reinstall
+        # on every main-frame navigation so the post-nav page is also
+        # instrumented. Sub-frame navs (iframes, about:srcdoc) ignored.
+        if method == "Page.frameNavigated":
+            frame = params.get("frame") or {}
+            if frame and not frame.get("parentId") and tab_id is not None:
+                self._schedule_reinject_probe(tab_id)
+
+        # Layout viewport resized (hidden→visible, banner commit,
+        # user window resize, devtools open/close, zoom). Invalidate
+        # the viewport cache so the next non-live reader — e.g.
+        # _read_focused_element — re-queries instead of returning a
+        # stale value. Click conversion already live-queries, so
+        # this is for the rect / focused_element paths that read
+        # _viewport_sizes directly.
+        if method == "Page.frameResized" and tab_id is not None:
+            try:
+                from .tools.inspection import _viewport_sizes
+
+                _viewport_sizes.pop(tab_id, None)
+            except Exception:
+                pass
+
+    def _schedule_reinject_probe(self, tab_id: int) -> None:
+        """Fire-and-forget re-injection of _HIVE_VP_PROBE_JS on the
+        current document of ``tab_id``. Called from sync context
+        inside ``_handle_cdp_event``, so we create a task on the
+        running loop. Failures are silent."""
+
+        async def _do() -> None:
+            try:
+                # The new document's global scope doesn't have
+                # __hive_vp_instrumented — the probe's idempotency
+                # guard works because nav cleared window state.
+                await self._cdp(
+                    tab_id,
+                    "Runtime.evaluate",
+                    {
+                        "expression": _HIVE_VP_PROBE_JS,
+                        "returnByValue": True,
+                        "awaitPromise": False,
+                    },
+                )
+            except Exception:
+                pass
+
+        try:
+            asyncio.get_event_loop().create_task(_do())
+        except RuntimeError:
+            pass
 
     # Default wait on a bridge command. Callers with known-slow ops
     # (full-page screenshots on slow networks, AX tree on huge pages)
@@ -303,9 +615,7 @@ class BeelineBridge:
             # what actually hung — the generic 'cdp' type is useless
             # when ten different CDP calls use the same type.
             detail = f" method={params.get('method')}" if params.get("method") else ""
-            raise RuntimeError(
-                f"Bridge command '{type_}'{detail} timed out after {effective_timeout:.0f}s"
-            ) from None
+            raise RuntimeError(f"Bridge command '{type_}'{detail} timed out after {effective_timeout:.0f}s") from None
         except BaseException:
             # CancelledError or any other exception — remove stale future so a late
             # response from the extension doesn't try to resolve a cancelled future.
@@ -395,9 +705,7 @@ class BeelineBridge:
                         )
                         return result
                 except Exception as retry_exc:
-                    logger.debug(
-                        "CDP reattach+retry for tab %d failed: %s", tab_id, retry_exc
-                    )
+                    logger.debug("CDP reattach+retry for tab %d failed: %s", tab_id, retry_exc)
             raise
 
     async def _try_enable_domain(self, tab_id: int, domain: str) -> None:
@@ -423,9 +731,7 @@ class BeelineBridge:
         Returns {"groupId": int, "tabId": int}.
         """
         result = await self._send("context.create", agentId=agent_id)
-        log_context_event(
-            "create", agent_id, group_id=result.get("groupId"), tab_id=result.get("tabId")
-        )
+        log_context_event("create", agent_id, group_id=result.get("groupId"), tab_id=result.get("tabId"))
         return result
 
     async def destroy_context(self, group_id: int) -> dict:
@@ -455,6 +761,9 @@ class BeelineBridge:
         # reattach on the reused id.
         self._cdp_attached.discard(tab_id)
         _interaction_highlights.pop(tab_id, None)
+        from .tools.inspection import clear_tab_state
+
+        clear_tab_state(tab_id)
         return result
 
     async def list_tabs(self, group_id: int | None = None) -> dict:
@@ -475,12 +784,110 @@ class BeelineBridge:
         """Attach CDP debugger to a tab.
 
         Returns {"ok": bool}.
+
+        First-attach-per-tab triggers Chrome's "<extension> started
+        debugging this browser" infobar, which shrinks the layout
+        viewport by ~30–70 CSS px. The banner's commit is async from
+        the attach return, so a screenshot taken immediately after
+        can capture the pre-banner layout, leaving the viewport
+        cache stale until the next screenshot or
+        ``_ensure_viewport_size`` call. We wait a short grace here
+        and proactively prime the viewport cache with the settled
+        (post-banner) dimensions, so the very first coord-conversion
+        after attach already operates on the real frame.
         """
         if tab_id in self._cdp_attached:
             return {"ok": True, "attached": False, "message": "Already attached"}
         result = await self._send("cdp.attach", tabId=tab_id)
-        if result.get("ok"):
-            self._cdp_attached.add(tab_id)
+        if not result.get("ok"):
+            return result
+        self._cdp_attached.add(tab_id)
+        # Prime the viewport cache so the first coord-conversion
+        # after attach has a reasonable seed. Also install the
+        # diagnostic viewport-change probe ([hive_vp] console
+        # messages that stream through our CDP-event channel).
+        # Failures are silent — cache will heal on next screenshot
+        # or _ensure_viewport_size call.
+        try:
+            from .tools.inspection import _viewport_sizes
+
+            eval_res = await self._cdp(
+                tab_id,
+                "Runtime.evaluate",
+                {
+                    "expression": "({w: window.innerWidth, h: window.innerHeight})",
+                    "returnByValue": True,
+                },
+            )
+            inner = (eval_res or {}).get("result", {}).get("value") or {}
+            cw = int(float(inner.get("w") or 0))
+            ch = int(float(inner.get("h") or 0))
+            if cw > 0 and ch > 0:
+                _viewport_sizes[tab_id] = (cw, ch)
+        except Exception:
+            pass
+
+        # Runtime must be enabled for consoleAPICalled events to
+        # fire; Page must be enabled for frame* / lifecycle events
+        # to reach the extension. Page.setLifecycleEventsEnabled
+        # is the critical one — without it Chrome withholds the
+        # DOMContentLoaded / load / firstMeaningfulPaint stream.
+        # Each wrapped in try so a failure on one domain doesn't
+        # block the others.
+        try:
+            await self._cdp(tab_id, "Runtime.enable", {})
+        except Exception:
+            pass
+        try:
+            await self._cdp(tab_id, "Page.enable", {})
+        except Exception:
+            pass
+        try:
+            await self._cdp(tab_id, "Page.setLifecycleEventsEnabled", {"enabled": True})
+        except Exception:
+            pass
+
+        # [hive_vp] probe — install resize / visibility listeners on
+        # the page so Chrome tells us when the renderer sees a
+        # viewport change. Uses console.info as a cheap transport
+        # through CDP; filtered server-side by the cdp_event
+        # handler. Idempotent via __hive_vp_instrumented.
+        try:
+            await self._cdp(
+                tab_id,
+                "Runtime.evaluate",
+                {
+                    "expression": _HIVE_VP_PROBE_JS,
+                    "returnByValue": True,
+                    "awaitPromise": False,
+                },
+            )
+        except Exception:
+            pass
+
+        # Canary — emit a recognisable marker from the page so we
+        # can verify end-to-end (page → CDP → extension → bridge →
+        # telemetry) is wired. Should produce one ``cdp_event``
+        # with method=Runtime.consoleAPICalled whose args start
+        # ``[hive_attach_canary]``. Zero canary entries after a
+        # run means the extension forwarder is stale and the user
+        # needs to reload the Hive extension in chrome://extensions.
+        try:
+            await self._cdp(
+                tab_id,
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "console.info('[hive_attach_canary]', "
+                        "JSON.stringify({tabId: " + str(tab_id) + ", ts: Date.now()}))"
+                    ),
+                    "returnByValue": True,
+                    "awaitPromise": False,
+                },
+            )
+        except Exception:
+            pass
+
         return result
 
     async def cdp_detach(self, tab_id: int) -> dict:
@@ -683,9 +1090,7 @@ class BeelineBridge:
         deadline = poll_start + timeout_ms / 1000
         node_id = None
         while asyncio.get_event_loop().time() < deadline:
-            result = await self._cdp(
-                tab_id, "DOM.querySelector", {"nodeId": root_id, "selector": selector}
-            )
+            result = await self._cdp(tab_id, "DOM.querySelector", {"nodeId": root_id, "selector": selector})
             node_id = result.get("nodeId")
             if node_id:
                 break
@@ -781,10 +1186,9 @@ class BeelineBridge:
                 # JavaScript click succeeded — highlight element
                 rx = value.get("x", 0) - value.get("width", 0) / 2
                 ry = value.get("y", 0) - value.get("height", 0) / 2
-                await self.highlight_rect(
-                    tab_id, rx, ry, value.get("width", 0), value.get("height", 0), label=selector
-                )
-                return {
+                await self.highlight_rect(tab_id, rx, ry, value.get("width", 0), value.get("height", 0), label=selector)
+                focused_info = await self._read_focused_element(tab_id)
+                resp = {
                     "ok": True,
                     "action": "click",
                     "selector": selector,
@@ -792,6 +1196,9 @@ class BeelineBridge:
                     "y": value.get("y", 0),
                     "method": "javascript",
                 }
+                if focused_info:
+                    resp["focused_element"] = focused_info
+                return resp
 
             # If JavaScript click failed, try CDP approach
             if isinstance(value, dict) and value.get("error"):
@@ -904,7 +1311,8 @@ class BeelineBridge:
             w = bounds_value.get("width", 0)
             h = bounds_value.get("height", 0)
             await self.highlight_rect(tab_id, x - w / 2, y - h / 2, w, h, label=selector)
-            return {
+            focused_info = await self._read_focused_element(tab_id)
+            resp = {
                 "ok": True,
                 "action": "click",
                 "selector": selector,
@@ -912,9 +1320,48 @@ class BeelineBridge:
                 "y": y,
                 "method": "cdp",
             }
+            if focused_info:
+                resp["focused_element"] = focused_info
+            return resp
 
         except Exception as e:
             return {"ok": False, "error": f"Click failed: {e}"}
+
+    async def _read_focused_element(self, tab_id: int) -> dict | None:
+        """Read document.activeElement and return a compact descriptor.
+
+        The JS returns ``rect`` fields in CSS px (they come straight
+        from ``getBoundingClientRect``). We convert them to fractions
+        of the viewport here so the agent sees a rect in the same
+        coord space it passed to click / hover / press_at.
+
+        Returns None on any failure — never raises.
+        """
+        try:
+            await self._try_enable_domain(tab_id, "Runtime")
+            result = await self.evaluate(tab_id, _FOCUSED_ELEMENT_JS)
+            info = (result or {}).get("result")
+            if info and isinstance(info, dict) and isinstance(info.get("rect"), dict):
+                from .tools.inspection import _viewport_sizes
+
+                vp = _viewport_sizes.get(tab_id)
+                if vp and vp[0] > 0 and vp[1] > 0:
+                    cw, ch = float(vp[0]), float(vp[1])
+                    r = info["rect"]
+                    info["rect"] = {
+                        "x": round(r.get("x", 0) / cw, 4),
+                        "y": round(r.get("y", 0) / ch, 4),
+                        "width": round(r.get("width", 0) / cw, 4),
+                        "height": round(r.get("height", 0) / ch, 4),
+                    }
+                else:
+                    # Degraded: cache missing (no screenshot taken
+                    # yet). Leave rect in CSS px and flag it so the
+                    # agent can tell.
+                    info["rectSpace"] = "css"
+            return info
+        except Exception:
+            return None
 
     async def click_coordinate(self, tab_id: int, x: float, y: float, button: str = "left") -> dict:
         """Click at specific coordinates."""
@@ -925,19 +1372,27 @@ class BeelineBridge:
         button_map = {"left": "left", "right": "right", "middle": "middle"}
         cdp_button = button_map.get(button, "left")
 
-        from .tools.inspection import _screenshot_scales, _screenshot_css_scales
-
-        phys_scale = _screenshot_scales.get(tab_id, "unset")
-        css_scale = _screenshot_css_scales.get(tab_id, "unset")
         logger.info(
-            "click_coordinate tab=%d: x=%.1f, y=%.1f → CDP Input.dispatchMouseEvent. "
-            "stored_scales: physicalScale=%s, cssScale=%s",
+            "click_coordinate tab=%d: x=%.1f, y=%.1f → CDP Input.dispatchMouseEvent",
             tab_id,
             x,
             y,
-            phys_scale,
-            css_scale,
         )
+
+        # Pre-click hit probe — log the element actually under (x, y)
+        # right before the dispatch so we can compare intended vs
+        # actual landing for the y-offset hunt. Best-effort, never
+        # blocks the click.
+        hit_probe = None
+        try:
+            # `return` prefix ensures evaluate() wraps as
+            # `(function(){ return (...)(x,y) })()` and the value
+            # actually comes back — without it the wrapper drops
+            # the result on the floor (returns undefined).
+            probe_result = await self.evaluate(tab_id, f"return ({_HIT_ELEMENT_JS})({x}, {y})")
+            hit_probe = (probe_result or {}).get("result")
+        except Exception:
+            hit_probe = None
 
         await self._cdp(
             tab_id,
@@ -951,15 +1406,42 @@ class BeelineBridge:
         )
 
         await self.highlight_point(tab_id, x, y, label=f"click ({x},{y})")
-        return {"ok": True, "action": "click_coordinate", "x": x, "y": y}
+
+        focused_info = await self._read_focused_element(tab_id)
+        resp = {"ok": True, "action": "click_coordinate", "x": x, "y": y}
+        if focused_info:
+            resp["focused_element"] = focused_info
+
+        # Telemetry side-channel: record where the click actually
+        # landed so we can audit the y-axis offset. Kept out of the
+        # response payload to avoid bloating what the agent sees.
+        if hit_probe is not None:
+            try:
+                from .telemetry import write_log
+
+                write_log(
+                    {
+                        "type": "click_hit_probe",
+                        "tab_id": tab_id,
+                        "intended": {"x": x, "y": y},
+                        "viewport": hit_probe.get("viewport"),
+                        "hit": hit_probe.get("hit"),
+                        "stack": hit_probe.get("stack"),
+                        "sweep": hit_probe.get("sweep"),
+                        "offsetInRect": hit_probe.get("offsetInRect"),
+                    }
+                )
+            except Exception:
+                pass
+        return resp
 
     async def type_text(
         self,
         tab_id: int,
-        selector: str,
+        selector: str | None,
         text: str,
         clear_first: bool = True,
-        delay_ms: int = 0,
+        delay_ms: int = 1,
         timeout_ms: int = 30000,
         use_insert_text: bool = True,
     ) -> dict:
@@ -995,79 +1477,101 @@ class BeelineBridge:
         await self._try_enable_domain(tab_id, "Input")
         await self._try_enable_domain(tab_id, "Runtime")
 
-        # Find + scroll + (optionally) clear via JS. We still need the
-        # rect, and clearing via `.value = ''` / `.textContent = ''`
-        # is the most reliable way to reset pre-existing content.
-        focus_script = f"""
-            (function() {{
-                const el = document.querySelector({json.dumps(selector)});
-                if (!el) return null;
+        if selector is not None:
+            # Find + scroll + (optionally) clear via JS. We still need the
+            # rect, and clearing via `.value = ''` / `.textContent = ''`
+            # is the most reliable way to reset pre-existing content.
+            focus_script = f"""
+                (function() {{
+                    const el = document.querySelector({json.dumps(selector)});
+                    if (!el) return null;
 
-                // Scroll into view so the click lands in-viewport.
-                el.scrollIntoView({{ block: 'center' }});
+                    // Scroll into view so the click lands in-viewport.
+                    el.scrollIntoView({{ block: 'center' }});
 
-                // Clear if requested.
-                if ({str(clear_first).lower()}) {{
-                    if (el.value !== undefined) {{
-                        el.value = '';
-                        // Nudge React's onChange — the framework reads
-                        // .value via a setter hook, and without firing
-                        // an input event the component state remains
-                        // stale after our value assignment.
-                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
-                    }} else if (el.isContentEditable) {{
-                        el.textContent = '';
-                        el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                    // Clear if requested.
+                    if ({str(clear_first).lower()}) {{
+                        if (el.value !== undefined) {{
+                            el.value = '';
+                            // Nudge React's onChange — the framework reads
+                            // .value via a setter hook, and without firing
+                            // an input event the component state remains
+                            // stale after our value assignment.
+                            el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        }} else if (el.isContentEditable) {{
+                            el.textContent = '';
+                            el.dispatchEvent(new Event('input', {{bubbles: true}}));
+                        }}
                     }}
-                }}
 
-                const r = el.getBoundingClientRect();
-                return {{
-                    x: r.left + r.width / 2,
-                    y: r.top + r.height / 2,
-                    w: r.width,
-                    h: r.height,
-                }};
-            }})();
-        """
+                    const r = el.getBoundingClientRect();
+                    return {{
+                        x: r.left + r.width / 2,
+                        y: r.top + r.height / 2,
+                        w: r.width,
+                        h: r.height,
+                    }};
+                }})();
+            """
 
-        focus_result = await self.evaluate(tab_id, focus_script)
-        rect = (focus_result or {}).get("result")
-
-        if not rect:
-            # Element not found — wait + retry until timeout.
-            deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
-            while asyncio.get_event_loop().time() < deadline:
-                result = await self.evaluate(tab_id, focus_script)
-                rect = (result or {}).get("result") if result else None
-                if rect:
-                    break
-                await asyncio.sleep(0.1)
+            focus_result = await self.evaluate(tab_id, focus_script)
+            rect = (focus_result or {}).get("result")
 
             if not rect:
-                return {"ok": False, "error": f"Element not found: {selector}"}
+                # Element not found — wait + retry until timeout.
+                deadline = asyncio.get_event_loop().time() + timeout_ms / 1000
+                while asyncio.get_event_loop().time() < deadline:
+                    result = await self.evaluate(tab_id, focus_script)
+                    rect = (result or {}).get("result") if result else None
+                    if rect:
+                        break
+                    await asyncio.sleep(0.1)
 
-        if not rect.get("w") or not rect.get("h"):
-            return {
-                "ok": False,
-                "error": f"Element has zero dimensions, can't click to focus: {selector}",
-            }
+                if not rect:
+                    return {"ok": False, "error": f"Element not found: {selector}"}
 
-        # Fire a real CDP pointer click at the element's center. This is
-        # what unblocks rich-text editors — JS el.focus() is not enough.
-        click_x = rect["x"]
-        click_y = rect["y"]
-        await self._cdp(
-            tab_id,
-            "Input.dispatchMouseEvent",
-            {"type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
-        )
-        await self._cdp(
-            tab_id,
-            "Input.dispatchMouseEvent",
-            {"type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
-        )
-        await asyncio.sleep(0.15)  # Let focus / editor-init animations settle.
+            if not rect.get("w") or not rect.get("h"):
+                return {
+                    "ok": False,
+                    "error": f"Element has zero dimensions, can't click to focus: {selector}",
+                }
+
+            # Fire a real CDP pointer click at the element's center. This is
+            # what unblocks rich-text editors — JS el.focus() is not enough.
+            click_x = rect["x"]
+            click_y = rect["y"]
+            await self._cdp(
+                tab_id,
+                "Input.dispatchMouseEvent",
+                {"type": "mousePressed", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
+            )
+            await self._cdp(
+                tab_id,
+                "Input.dispatchMouseEvent",
+                {"type": "mouseReleased", "x": click_x, "y": click_y, "button": "left", "clickCount": 1},
+            )
+            await asyncio.sleep(0.15)  # Let focus / editor-init animations settle.
+        else:
+            # No selector — assume the caller already focused the target
+            # element (e.g. via browser_click_coordinate). Just clear the
+            # active element if requested, then insert text directly.
+            if clear_first:
+                await self.evaluate(
+                    tab_id,
+                    """
+                    (function() {
+                        const el = document.activeElement;
+                        if (!el) return;
+                        if (el.value !== undefined) {
+                            el.value = '';
+                            el.dispatchEvent(new Event('input', {bubbles: true}));
+                        } else if (el.isContentEditable) {
+                            el.textContent = '';
+                            el.dispatchEvent(new Event('input', {bubbles: true}));
+                        }
+                    })();
+                """,
+                )
 
         if use_insert_text and delay_ms <= 0:
             # CDP Input.insertText is the most reliable way to insert
@@ -1107,18 +1611,38 @@ class BeelineBridge:
                     await asyncio.sleep(delay_ms / 1000)
 
         # Highlight the element that was typed into
-        rect_result = await self.evaluate(
-            tab_id,
-            f"(function(){{const el=document.querySelector("
-            f"{json.dumps(selector)});if(!el)return null;"
-            f"const r=el.getBoundingClientRect();"
-            f"return{{x:r.left,y:r.top,w:r.width,h:r.height}};}})()",
-        )
-        rect = (rect_result or {}).get("result")
-        if rect:
-            await self.highlight_rect(
-                tab_id, rect["x"], rect["y"], rect["w"], rect["h"], label=selector
+        if selector is not None:
+            rect_result = await self.evaluate(
+                tab_id,
+                f"(function(){{const el=document.querySelector("
+                f"{json.dumps(selector)});if(!el)return null;"
+                f"const r=el.getBoundingClientRect();"
+                f"return{{x:r.left,y:r.top,w:r.width,h:r.height}};}})()",
             )
+            rect = (rect_result or {}).get("result")
+            if rect:
+                await self.highlight_rect(tab_id, rect["x"], rect["y"], rect["w"], rect["h"], label=selector)
+        else:
+            # Highlight the active element when no selector was provided.
+            # Drill into same-origin iframes to find the real focused
+            # element — the top-level activeElement may be a full-screen
+            # iframe whose rect covers the entire viewport.
+            rect_result = await self.evaluate(
+                tab_id,
+                "(function(){"
+                "var el=document.activeElement;"
+                "try{while(el&&el.tagName==='IFRAME'&&el.contentDocument){"
+                "el=el.contentDocument.activeElement;"
+                "}}catch(e){}"
+                "if(!el||el===document.body||el===document.documentElement)return null;"
+                "const r=el.getBoundingClientRect();"
+                "return{x:r.left,y:r.top,w:r.width,h:r.height};})()",
+            )
+            rect = (rect_result or {}).get("result")
+            if rect:
+                await self.highlight_rect(
+                    tab_id, rect["x"], rect["y"], rect["w"], rect["h"], label="active element", border_style="dashed"
+                )
         return {"ok": True, "action": "type", "selector": selector, "length": len(text)}
 
     # CDP Input.dispatchKeyEvent modifiers bitmask.
@@ -1130,12 +1654,12 @@ class BeelineBridge:
     # event, which is what actually triggers browser shortcuts like
     # Ctrl+A, Cmd+L, Shift+Tab.
     _MODIFIER_KEYS = {
-        "alt":     {"key": "Alt",     "code": "AltLeft",     "windowsVirtualKeyCode": 18},
-        "ctrl":    {"key": "Control", "code": "ControlLeft", "windowsVirtualKeyCode": 17},
+        "alt": {"key": "Alt", "code": "AltLeft", "windowsVirtualKeyCode": 18},
+        "ctrl": {"key": "Control", "code": "ControlLeft", "windowsVirtualKeyCode": 17},
         "control": {"key": "Control", "code": "ControlLeft", "windowsVirtualKeyCode": 17},
-        "meta":    {"key": "Meta",    "code": "MetaLeft",    "windowsVirtualKeyCode": 91},
-        "cmd":     {"key": "Meta",    "code": "MetaLeft",    "windowsVirtualKeyCode": 91},
-        "shift":   {"key": "Shift",   "code": "ShiftLeft",   "windowsVirtualKeyCode": 16},
+        "meta": {"key": "Meta", "code": "MetaLeft", "windowsVirtualKeyCode": 91},
+        "cmd": {"key": "Meta", "code": "MetaLeft", "windowsVirtualKeyCode": 91},
+        "shift": {"key": "Shift", "code": "ShiftLeft", "windowsVirtualKeyCode": 16},
     }
 
     def _cdp_modifier_mask(self, modifiers: list[str] | None) -> int:
@@ -1169,9 +1693,7 @@ class BeelineBridge:
         if selector:
             doc = await self._cdp(tab_id, "DOM.getDocument")
             root_id = doc.get("root", {}).get("nodeId")
-            result = await self._cdp(
-                tab_id, "DOM.querySelector", {"nodeId": root_id, "selector": selector}
-            )
+            result = await self._cdp(tab_id, "DOM.querySelector", {"nodeId": root_id, "selector": selector})
             node_id = result.get("nodeId")
             if node_id:
                 await self._cdp(tab_id, "DOM.focus", {"nodeId": node_id})
@@ -1490,6 +2012,7 @@ class BeelineBridge:
         h: float,
         label: str = "",
         color: dict | None = None,
+        border_style: str = "solid",
     ) -> None:
         """Inject a visible highlight overlay into the page DOM.
 
@@ -1518,7 +2041,7 @@ class BeelineBridge:
           box.id = '__hive_hl';
           box.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;'
             + 'left:{int(x)}px;top:{int(y)}px;width:{max(1, int(w))}px;height:{max(1, int(h))}px;'
-            + 'border:2px solid {border_rgb};background:{bg_rgba};'
+            + 'border:2px {border_style} {border_rgb};background:{bg_rgba};'
             + 'border-radius:3px;transition:opacity 0.4s ease;opacity:1;'
             + 'box-shadow:0 0 8px {bg_rgba};';
 
@@ -1684,11 +2207,20 @@ class BeelineBridge:
             pass
         _interaction_highlights.pop(tab_id, None)
 
-    async def scroll(self, tab_id: int, direction: str = "down", amount: int = 500) -> dict:
-        """Scroll the page.
+    async def scroll(
+        self,
+        tab_id: int,
+        direction: str = "down",
+        amount: int = 500,
+        selector: str | None = None,
+    ) -> dict:
+        """Scroll the page or a specific scrollable container.
 
-        Uses JavaScript to find and scroll the appropriate container.
-        Handles SPAs like LinkedIn where content is in a nested scrollable div.
+        If ``selector`` is given, scroll that element directly (supports
+        '>>>' shadow-piercing selectors). Otherwise pick a container with
+        a direction-aware heuristic that prefers the visible scroll area
+        at the viewport center, falling back to the largest visible
+        scrollable element, then to ``window.scrollBy``.
         """
         delta_x = 0
         delta_y = 0
@@ -1701,47 +2233,101 @@ class BeelineBridge:
         elif direction == "left":
             delta_x = -amount
 
-        # JavaScript scroll that finds the largest scrollable container
-        # NOTE: Do NOT wrap in IIFE - evaluate() already wraps scripts
+        # Direction axis: only consider candidates that can actually scroll
+        # along the requested axis. 'y' for up/down, 'x' for left/right.
+        axis = "y" if direction in ("up", "down") else "x"
+
+        selector_json = json.dumps(selector) if selector else "null"
+
+        # NOTE: Do NOT wrap in IIFE — evaluate() already wraps scripts.
+        # Use behavior:'instant' so the post-scroll snapshot reflects the
+        # final state without racing the smooth-scroll animation.
         scroll_script = f"""
-            // Find the largest scrollable container
-            const candidates = [];
-            const allElements = document.querySelectorAll('*');
+            {self._SHADOW_QUERY_JS}
 
-            for (const el of allElements) {{
-                const style = getComputedStyle(el);
-                const overflow = style.overflow + style.overflowY;
+            const dx = {delta_x};
+            const dy = {delta_y};
+            const axis = {json.dumps(axis)};
+            const userSelector = {selector_json};
 
-                if (overflow.includes('scroll') || overflow.includes('auto')) {{
-                    const rect = el.getBoundingClientRect();
-                    if (rect.width > 100 && rect.height > 100 &&
-                        el.scrollHeight > el.clientHeight + 100) {{
-                        candidates.push({{el: el, area: rect.width * rect.height}});
-                    }}
+            function canScroll(el) {{
+                if (!el || el.nodeType !== 1) return false;
+                if (el === document.scrollingElement || el === document.documentElement || el === document.body) {{
+                    return axis === 'y'
+                        ? document.documentElement.scrollHeight > window.innerHeight + 1
+                        : document.documentElement.scrollWidth > window.innerWidth + 1;
                 }}
+                const style = getComputedStyle(el);
+                if (style.visibility === 'hidden' || style.display === 'none') return false;
+                const overflow = axis === 'y'
+                    ? (style.overflowY + style.overflow)
+                    : (style.overflowX + style.overflow);
+                if (!/auto|scroll|overlay/.test(overflow)) return false;
+                return axis === 'y'
+                    ? el.scrollHeight > el.clientHeight + 1
+                    : el.scrollWidth > el.clientWidth + 1;
             }}
 
+            function findScrollableAncestor(el) {{
+                let node = el;
+                while (node && node !== document.body && node !== document.documentElement) {{
+                    if (canScroll(node)) return node;
+                    node = node.parentElement;
+                }}
+                return null;
+            }}
+
+            // 1. Explicit selector wins
+            if (userSelector) {{
+                const el = userSelector.includes('>>>')
+                    ? _shadowQuery(userSelector)
+                    : document.querySelector(userSelector);
+                if (!el) {{
+                    return {{ success: false, error: 'selector_not_found', selector: userSelector }};
+                }}
+                if (!canScroll(el)) {{
+                    return {{ success: false, error: 'not_scrollable_in_direction',
+                             selector: userSelector, axis: axis, tag: el.tagName }};
+                }}
+                el.scrollBy({{ top: dy, left: dx, behavior: 'instant' }});
+                return {{ success: true, method: 'selector', tag: el.tagName }};
+            }}
+
+            // 2. Prefer the scrollable ancestor at the viewport center —
+            //    a much better proxy for "what the agent is looking at"
+            //    than "largest element on the page."
+            const cx = window.innerWidth / 2;
+            const cy = window.innerHeight / 2;
+            const elAtCenter = document.elementFromPoint(cx, cy);
+            const centerHit = findScrollableAncestor(elAtCenter);
+            if (centerHit) {{
+                centerHit.scrollBy({{ top: dy, left: dx, behavior: 'instant' }});
+                return {{ success: true, method: 'viewport-center', tag: centerHit.tagName }};
+            }}
+
+            // 3. Fallback: largest visible scrollable element on the
+            //    correct axis. Filters out hidden/offscreen drawers and
+            //    elements that scroll the wrong way.
+            const candidates = [];
+            for (const el of document.querySelectorAll('*')) {{
+                if (!canScroll(el)) continue;
+                const rect = el.getBoundingClientRect();
+                if (rect.width < 50 || rect.height < 50) continue;
+                // Must intersect the viewport
+                if (rect.bottom <= 0 || rect.top >= window.innerHeight) continue;
+                if (rect.right <= 0 || rect.left >= window.innerWidth) continue;
+                candidates.push({{ el: el, area: rect.width * rect.height }});
+            }}
             candidates.sort((a, b) => b.area - a.area);
-            const container = candidates.length > 0 ? candidates[0].el : null;
-
-            if (container) {{
-                container.scrollBy({{ top: {delta_y}, left: {delta_x}, behavior: 'smooth' }});
-                return {{
-                    success: true,
-                    method: 'container',
-                    tag: container.tagName,
-                    scrolled: true
-                }};
+            if (candidates.length > 0) {{
+                const container = candidates[0].el;
+                container.scrollBy({{ top: dy, left: dx, behavior: 'instant' }});
+                return {{ success: true, method: 'largest-visible', tag: container.tagName }};
             }}
 
-            // Fallback to window scroll
-            window.scrollBy({{ top: {delta_y}, left: {delta_x}, behavior: 'smooth' }});
-            return {{
-                success: true,
-                method: 'window',
-                tag: 'WINDOW',
-                scrolled: true
-            }};
+            // 4. Last resort: window scroll
+            window.scrollBy({{ top: dy, left: dx, behavior: 'instant' }});
+            return {{ success: true, method: 'window', tag: 'WINDOW' }};
         """
 
         try:
@@ -1757,8 +2343,18 @@ class BeelineBridge:
                     "method": value.get("method", "js"),
                     "container": value.get("tag", "unknown"),
                 }
-            else:
-                return {"ok": False, "error": "scroll script returned failure"}
+            err = value.get("error") or "scroll script returned failure"
+            if err == "selector_not_found":
+                return {"ok": False, "error": f"Element not found: {value.get('selector')}"}
+            if err == "not_scrollable_in_direction":
+                return {
+                    "ok": False,
+                    "error": (
+                        f"Element {value.get('tag')} ({value.get('selector')}) is not "
+                        f"scrollable along the {value.get('axis')} axis"
+                    ),
+                }
+            return {"ok": False, "error": err}
 
         except TimeoutError:
             return {"ok": False, "error": "scroll timed out"}
@@ -1798,9 +2394,7 @@ class BeelineBridge:
         )
         rect = (rect_result or {}).get("result")
         if rect:
-            await self.highlight_rect(
-                tab_id, rect["x"], rect["y"], rect["w"], rect["h"], label=selector
-            )
+            await self.highlight_rect(tab_id, rect["x"], rect["y"], rect["w"], rect["h"], label=selector)
 
         return {"ok": True, "action": "select", "selector": selector, "selected": values}
 
@@ -1814,9 +2408,7 @@ class BeelineBridge:
         stripped = script.strip()
 
         # Already a complete IIFE — run as-is, no re-wrapping
-        is_iife = stripped.startswith("(function") and (
-            stripped.endswith("})()") or stripped.endswith("})();")
-        )
+        is_iife = stripped.startswith("(function") and (stripped.endswith("})()") or stripped.endswith("})();"))
         # Arrow-function IIFE: (() => { ... })()
         is_arrow_iife = stripped.startswith("(()") and (
             stripped.endswith("})()")
@@ -1851,9 +2443,7 @@ class BeelineBridge:
         if "exceptionDetails" in result:
             ex = result["exceptionDetails"]
             # Extract the actual exception message from the nested structure
-            ex_value = (ex.get("exception") or {}).get("description") or ex.get(
-                "text", "Script error"
-            )
+            ex_value = (ex.get("exception") or {}).get("description") or ex.get("text", "Script error")
             return {"ok": False, "error": ex_value}
 
         # The CDP response structure is {result: {type: ..., value: ...}}
@@ -1867,7 +2457,7 @@ class BeelineBridge:
             "result": value,
         }
 
-    async def snapshot(self, tab_id: int, timeout_s: float = 30.0) -> dict:
+    async def snapshot(self, tab_id: int, timeout_s: float = 30.0, mode: str = "default") -> dict:
         """Get an accessibility snapshot of the page.
 
         Uses a hybrid approach:
@@ -1878,6 +2468,7 @@ class BeelineBridge:
         Args:
             tab_id: The tab ID to snapshot
             timeout_s: Maximum time to spend building snapshot (default 10s)
+            mode: Filtering mode — "default", "simple", or "interactive"
         """
         try:
             async with asyncio.timeout(timeout_s):
@@ -1909,8 +2500,11 @@ class BeelineBridge:
                 )
                 return await self._dom_snapshot(tab_id)
 
+            # Clean redundant InlineTextBox children before formatting
+            nodes = self._clean_inline_text_boxes(nodes)
+
             # Format the accessibility tree (with node limit)
-            snapshot = self._format_ax_tree(nodes, max_nodes=2000)
+            snapshot = self._format_ax_tree(nodes, max_nodes=2000, mode=mode)
 
             # Get URL
             url_result = await self._cdp(
@@ -2044,13 +2638,78 @@ class BeelineBridge:
             "tree": "\n".join(lines),
         }
 
-    def _format_ax_tree(self, nodes: list[dict], max_nodes: int = 2000) -> str:
+    @staticmethod
+    def _clean_inline_text_boxes(nodes: list[dict]) -> list[dict]:
+        """Remove redundant InlineTextBox children from StaticText nodes.
+
+        If a StaticText node has 3+ InlineTextBox children and ALL their
+        text is already contained in the StaticText's name, remove all
+        the InlineTextBox children (they add no information).
+        """
+        by_id = {n["nodeId"]: n for n in nodes}
+        children_map: dict[str, list[str]] = {}
+        for n in nodes:
+            for child_id in n.get("childIds", []):
+                children_map.setdefault(n["nodeId"], []).append(child_id)
+
+        ids_to_remove: set[str] = set()
+
+        for n in nodes:
+            role_info = n.get("role", {})
+            role = role_info.get("value", "") if isinstance(role_info, dict) else str(role_info)
+            if role != "StaticText":
+                continue
+
+            child_ids = children_map.get(n["nodeId"], [])
+            if len(child_ids) < 3:
+                continue
+
+            name_info = n.get("name", {})
+            parent_name = name_info.get("value", "") if isinstance(name_info, dict) else str(name_info)
+            if not parent_name:
+                continue
+
+            all_inline = True
+            for cid in child_ids:
+                child = by_id.get(cid)
+                if not child:
+                    all_inline = False
+                    break
+                child_role_info = child.get("role", {})
+                child_role = (
+                    child_role_info.get("value", "") if isinstance(child_role_info, dict) else str(child_role_info)
+                )
+                if child_role != "InlineTextBox":
+                    all_inline = False
+                    break
+                child_name_info = child.get("name", {})
+                child_name = (
+                    child_name_info.get("value", "") if isinstance(child_name_info, dict) else str(child_name_info)
+                )
+                if child_name and child_name not in parent_name:
+                    all_inline = False
+                    break
+
+            if all_inline:
+                ids_to_remove.update(child_ids)
+                n["childIds"] = []
+
+        if not ids_to_remove:
+            return nodes
+
+        return [n for n in nodes if n["nodeId"] not in ids_to_remove]
+
+    def _format_ax_tree(self, nodes: list[dict], max_nodes: int = 2000, mode: str = "default") -> str:
         """Format a CDP Accessibility.getFullAXTree result.
 
         Args:
             nodes: List of accessibility tree nodes
             max_nodes: Maximum number of nodes to process (prevents hangs on huge trees)
+            mode: Filtering mode — "default" (full tree), "simple" (interactive +
+                  content, skip unnamed structural), "interactive" (interactive only)
         """
+        from .refs import INTERACTIVE_ROLES, STRUCTURAL_ROLES
+
         if not nodes:
             return "(empty tree)"
 
@@ -2090,10 +2749,20 @@ class BeelineBridge:
                     _walk(cid, depth)
                 return
 
-            node_counter[0] += 1
-
             name_info = node.get("name", {})
             name = name_info.get("value", "") if isinstance(name_info, dict) else str(name_info)
+
+            # Mode-based filtering — skip node but walk children at same depth
+            if mode == "interactive" and role not in INTERACTIVE_ROLES:
+                for cid in children_map.get(node_id, []):
+                    _walk(cid, depth)
+                return
+            if mode == "simple" and role in STRUCTURAL_ROLES and not name:
+                for cid in children_map.get(node_id, []):
+                    _walk(cid, depth)
+                return
+
+            node_counter[0] += 1
 
             # Build property annotations
             props: list[str] = []
@@ -2111,18 +2780,7 @@ class BeelineBridge:
             label = f"- {role}"
 
             # Add ref for interactive elements
-            interactive_roles = {
-                "button",
-                "link",
-                "textbox",
-                "checkbox",
-                "radio",
-                "combobox",
-                "menuitem",
-                "tab",
-                "searchbox",
-            }
-            if role in interactive_roles or name:
+            if role in INTERACTIVE_ROLES or name:
                 ref_counter[0] += 1
                 ref_id = f"e{ref_counter[0]}"
                 ref_map[ref_id] = f"[{role}]{name}"
@@ -2175,9 +2833,7 @@ class BeelineBridge:
 
         return {"ok": False, "error": f"Element not found: {selector}"}
 
-    async def get_attribute(
-        self, tab_id: int, selector: str, attribute: str, timeout_ms: int = 30000
-    ) -> dict:
+    async def get_attribute(self, tab_id: int, selector: str, attribute: str, timeout_ms: int = 30000) -> dict:
         """Get an attribute value of an element."""
         await self.cdp_attach(tab_id)
 
@@ -2333,6 +2989,12 @@ class BeelineBridge:
                     "devicePixelRatio": dpr,
                     "cssWidth": css_w,
                     "cssHeight": css_h,
+                    # Raw PNG pixel dims so callers can compare against
+                    # cssWidth/cssHeight × dpr and detect viewport ↔
+                    # capture mismatches (e.g. devtools-attached infobar
+                    # shifting one but not the other).
+                    "pngWidth": png_w,
+                    "pngHeight": png_h,
                     "data": data,
                     "mimeType": "image/png",
                 }
